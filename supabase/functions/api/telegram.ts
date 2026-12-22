@@ -19,6 +19,7 @@ const HELP = `Escríbeme el monto y en qué gastaste:
 15 lucas bencina
 8.900 almuerzo débito
 30000 jumbo ayer
+300000 zapatillas en 3 cuotas
 
 Ingresos: ingreso 1500000 sueldo
 Pasajes: pasaje 45000 La Serena a Antofagasta 12/01 vuelta 20/01
@@ -43,7 +44,8 @@ async function call(method: string, payload: object = {}) {
   return data.result
 }
 
-export function telegram(app: Hono<any>, sql: any, derive: (use: string) => Promise<string>) {
+export function telegram(app: Hono<any>, sql: any, derive: (use: string) => Promise<string>,
+  createInstallments: (userId: string, t: any, n: number, flight: any) => Promise<string | null>) {
   const secret = () => derive('gastos-app/telegram/v1')
 
   const categoriesOf = (userId: string) => sql`select id, name, type from categories where is_default or user_id = ${userId} order by name`
@@ -64,6 +66,18 @@ export function telegram(app: Hono<any>, sql: any, derive: (use: string) => Prom
       left join periods p on p.id = t.period_id where t.id = ${id} and t.user_id = ${userId}`
     if (!t) return null
     const { income, spent } = await balance(userId, t.periodId)
+    if (t.installmentGroup) {
+      const parts = await sql`select amount::float8 as amount from transactions where installment_group = ${t.installmentGroup} order by installment_number`
+      const total = parts.reduce((s: number, x: any) => s + x.amount, 0)
+      const lines = [`${t.flightDate ? 'Pasaje guardado' : 'Compra guardada'}: ${clp(total)} en ${parts.length} cuotas de ${clp(parts[1].amount)}`,
+        t.flightDate ? `${t.flightOrigin} a ${t.flightDestination}, ida el ${day(isoDay(t.flightDate))}${t.flightReturnDate ? ` y vuelta el ${day(isoDay(t.flightReturnDate))}` : ''}`
+          : `${t.category}${norm(t.description) === norm(t.category) ? '' : ` (${t.description})`}`,
+        `La primera cuota cuenta en ${t.period}; las demás, en los períodos siguientes.`, '',
+        income > 0 ? `Te queda ${clp(income - spent)}` : `Llevas ${clp(spent)} en gastos. Registra tu sueldo para saber cuánto te queda.`]
+      const row = [{ text: 'Deshacer', callback_data: `d:${id}` }]
+      if (!t.flightDate) row.unshift({ text: 'Cambiar categoría', callback_data: `k:${id}` })
+      return { text: lines.join('\n'), reply_markup: { inline_keyboard: [row, openApp()] } }
+    }
     const lines = [`${t.type === 'income' ? 'Ingreso guardado' : t.flightDate ? 'Pasaje guardado' : 'Gasto guardado'}: ${clp(Number(t.amount))}`]
     if (t.flightDate) {
       lines.push(`${t.flightOrigin} a ${t.flightDestination}, ida el ${day(isoDay(t.flightDate))}${t.flightReturnDate ? ` y vuelta el ${day(isoDay(t.flightReturnDate))}` : ''}`)
@@ -79,6 +93,7 @@ export function telegram(app: Hono<any>, sql: any, derive: (use: string) => Prom
   const register = async (userId: string, raw: string, today: string, chosen?: string) => {
     const p = parseMessage(raw, today)
     if (!p.amount) return { text: `No encontré el monto. Escríbelo completo, por ejemplo: 12500 supermercado\n\n/ayuda muestra más ejemplos.` }
+    if (p.installments > 1 && (p.kind === 'income' || p.installments > 60 || p.amount < p.installments)) return { text: 'No entendí las cuotas. Escríbelo así: 300000 zapatillas en 3 cuotas' }
     if (!p.date) return { text: 'No entendí la fecha. Escríbela como 15/12.' }
     if (p.kind === 'flight' && !p.flight) return { text: 'Para un pasaje necesito la ruta y la fecha del vuelo. Por ejemplo:\npasaje 45000 La Serena a Antofagasta 12/01 vuelta 20/01' }
 
@@ -103,6 +118,11 @@ export function telegram(app: Hono<any>, sql: any, derive: (use: string) => Prom
     const f = p.flight
     const description = (f ? `${f.origin} a ${f.destination}` : p.rest ? p.rest[0].toUpperCase() + p.rest.slice(1) : category.name).slice(0, 300)
     const method = p.method ?? (category.type === 'income' ? 'bank_transfer' : 'credit_card')
+    if (p.installments > 1 && category.type === 'expense') {
+      const id = await createInstallments(userId, { categoryId: category.id, amount: p.amount, description, date: p.date, method, notes: null }, p.installments,
+        { date: f?.date ?? null, back: f?.back ?? null, origin: f?.origin ?? null, destination: f?.destination ?? null })
+      return (await confirmation(userId, id!))!
+    }
     const [t] = await sql`insert into transactions (user_id, category_id, period_id, type, amount, description, date, payment_method,
         flight_date, flight_return_date, flight_origin, flight_destination)
       values (${userId}, ${category.id}, ${period.id}, ${category.type}, ${p.amount}, ${description}, ${p.date}, ${method},
@@ -164,15 +184,17 @@ export function telegram(app: Hono<any>, sql: any, derive: (use: string) => Prom
       const [first] = await sql`insert into telegram_updates (update_id) values (${-m.message_id * 1000 - (Math.abs(m.chat.id) % 1000)}) on conflict do nothing returning update_id`
       if (first) await edit(await register(userId, original.text, chileDay(original.date), id))
     } else if (action === 'd' && id.length === 36) {
-      const [t] = await sql`delete from transactions where id = ${id} and user_id = ${userId} returning amount, description`
-      await edit({ text: t ? `Eliminado: ${clp(Number(t.amount))} (${t.description})` : 'Ese movimiento ya no existe.' })
+      const gone = await sql`delete from transactions where user_id = ${userId}
+        and (id = ${id} or installment_group = (select installment_group from transactions where id = ${id} and user_id = ${userId})) returning amount, description`
+      await edit({ text: gone.length ? `Eliminado: ${clp(gone.reduce((s: number, x: any) => s + Number(x.amount), 0))} (${gone[0].description})` : 'Ese movimiento ya no existe.' })
     } else if (action === 'k' && id.length === 36) {
       const [t] = await sql`select type from transactions where id = ${id} and user_id = ${userId}`
       if (!t) await edit({ text: 'Ese movimiento ya no existe.' })
       else await edit({ text: 'Elige la categoría correcta:', reply_markup: keyboard((await categoriesOf(userId)).filter((c: any) => c.type === t.type), (c) => `m:${id}:${c.id.slice(0, 8)}`) })
     } else if (action === 'm' && id.length === 36 && short) {
       const cat = (await categoriesOf(userId)).find((c: any) => c.id.startsWith(short))
-      if (cat) await sql`update transactions set category_id = ${cat.id}, updated_at = now() where id = ${id} and user_id = ${userId} and type = ${cat.type}`
+      if (cat) await sql`update transactions set category_id = ${cat.id}, updated_at = now() where user_id = ${userId} and type = ${cat.type}
+        and (id = ${id} or installment_group = (select installment_group from transactions where id = ${id} and user_id = ${userId}))`
       await edit((await confirmation(userId, id)) ?? { text: 'Ese movimiento ya no existe.' })
     }
     return done()

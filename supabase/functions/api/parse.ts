@@ -34,7 +34,7 @@ const readDate = (m: RegExpMatchArray, today: string, future: boolean) => {
 }
 
 export interface Parsed {
-  kind: 'expense' | 'income' | 'flight'; amount: number | null; rest: string; date: string; method: string | null
+  kind: 'expense' | 'income' | 'flight'; amount: number | null; rest: string; date: string; method: string | null; installments: number
   flight?: { origin: string; destination: string; date: string; back: string | null } | null
 }
 
@@ -65,6 +65,9 @@ export function parseMessage(raw: string, today: string): Parsed {
     else { take(/\bhoy\b/); const m = take(new RegExp(`(?:\\bel\\s+)?${DATE.source}`)); if (m) date = readDate(m, today, false) ?? '' }
   }
 
+  const c = take(/\b(?:en |a )?(\d{1,2}) cuotas?\b(?: (?:sin|con) interes(?:es)?)?/)
+  const installments = c ? Math.max(1, Number(c[1])) : 1
+
   let method: string | null = null
   for (const [re, value] of METHODS) if (take(re)) { method = value; break }
 
@@ -78,7 +81,7 @@ export function parseMessage(raw: string, today: string): Parsed {
   if (pick) cut(pick.m.index!, pick.m[0].length)
 
   const rest = text.replace(/\s+/g, ' ').replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, '').replace(/^(?:en|de|por)\s+/i, '').trim()
-  const parsed: Parsed = { kind, amount: pick?.value ?? null, rest, date, method }
+  const parsed: Parsed = { kind, amount: pick?.value ?? null, rest, date, method, installments }
   if (kind === 'flight') {
     const [, o, d] = rest.replace(/^(?:desde|de)\s+/i, '').match(/^(.+?)(?:\s+(?:a|hasta)\s+|\s*[-–>]+\s*)(.+)$/i) ?? []
     const cap = (s: string) => s.trim().replace(/(^|\s)(?!(?:de|del)\s)\S/g, (c) => c.toUpperCase())

@@ -6,6 +6,7 @@ import { sign, verify } from 'hono/jwt'
 import postgres from 'postgres'
 import bcrypt from 'bcryptjs'
 import { telegram } from './telegram.ts'
+import { installments } from './installments.ts'
 
 const EXTRA_CATEGORY_ID = '00000000-0000-0000-0000-000000000099'
 const MESES = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre']
@@ -25,6 +26,8 @@ const derive = async (use: string) => {
   return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, '0')).join('')
 }
 const jwtSecret = derive('gastos-app/sesiones/v1')
+
+const cuotas = installments(sql)
 
 class ApiError extends Error {
   constructor(public status: 400 | 401 | 404 | 409, message: string) { super(message) }
@@ -139,7 +142,7 @@ app.post('/auth/login', async (c) => {
   return c.json(await session(u))
 })
 
-const bot = telegram(app, sql, derive)
+const bot = telegram(app, sql, derive, cuotas.create)
 bot.webhook()
 
 // Desde aquí, todo exige sesión.
@@ -203,6 +206,7 @@ app.post('/periods', async (c) => {
   if (end <= start) throw new ApiError(400, 'El cierre debe ser posterior al inicio')
   const [row] = await sql`insert into periods (user_id, name, start_date, end_date)
     values (${c.get('userId')}, ${b.name ? text(b.name, 'El nombre', 80) : periodName(end)}, ${start}, ${end}) returning *`
+  await cuotas.attach(c.get('userId')) // las cuotas que se cobran en este período empiezan a contar
   return c.json({ data: row, message: 'Período creado' }, 201)
 })
 
@@ -214,6 +218,7 @@ app.patch('/periods/:id', async (c) => {
   if (end <= start) throw new ApiError(400, 'El cierre debe ser posterior al inicio')
   const [row] = await sql`update periods set name = ${b.name ? text(b.name, 'El nombre', 80) : old.name}, start_date = ${start}, end_date = ${end}, updated_at = now()
     where id = ${old.id} returning *`
+  await cuotas.attach(c.get('userId'))
   return c.json({ data: row, message: 'Período actualizado' })
 })
 
@@ -333,8 +338,24 @@ app.get('/transactions/dashboard', async (c) => {
 
 // Todos los pasajes, por fecha de vuelo.
 app.get('/transactions/flights', async (c) =>
-  c.json({ data: await withCategory(await sql`select * from transactions
-    where user_id = ${c.get('userId')} and flight_date is not null order by flight_date, created_at limit 1000`) }))
+  c.json({ data: await withCategory(await sql`select t.*, case when t.installment_group is null then t.amount
+      else (select sum(z.amount) from transactions z where z.installment_group = t.installment_group) end as amount
+    from transactions t where t.user_id = ${c.get('userId')} and t.flight_date is not null order by t.flight_date, t.created_at limit 1000`) }))
+
+app.get('/transactions/installments', async (c) => {
+  const { purchases, months } = await cuotas.pending(c.get('userId'))
+  return c.json({ data: { purchases: await withCategory(purchases), months } })
+})
+
+// Cambios que valen para toda la compra; monto, fecha y número de cuotas no se editan.
+app.patch('/transactions/installments/:id', async (c) => {
+  const b = await body(c), userId = c.get('userId')
+  const categoryId = await ownCategory(userId, b.categoryId), description = text(b.description, 'La descripción')
+  const rows = await sql`update transactions set category_id = ${categoryId}, description = ${description}, updated_at = now()
+    where installment_group = ${pathId(c)} and user_id = ${userId} returning id`
+  if (!rows.length) throw new ApiError(404, 'Compra no encontrada')
+  return c.json({ message: 'Compra actualizada' })
+})
 
 app.post('/transactions/copy-fixed', async (c) => {
   const b = await body(c), userId = c.get('userId')
@@ -354,6 +375,16 @@ app.post('/transactions', async (c) => {
     payment_method: method(b.paymentMethod || 'cash'), notes: b.notes ? text(b.notes, 'La nota', 2000) : null, is_fixed: b.isFixed === true,
   }
   const f = flight(b, row.type)
+  if (b.installments !== undefined && Number(b.installments) !== 1) {
+    const n = Number(b.installments)
+    if (!Number.isInteger(n) || n < 2 || n > 60) throw new ApiError(400, 'El número de cuotas no es válido')
+    if (row.type !== 'expense') throw new ApiError(400, 'Solo los gastos pueden ir en cuotas')
+    if (row.amount < n) throw new ApiError(400, 'El monto es muy bajo para esa cantidad de cuotas')
+    const id = await cuotas.create(userId, { categoryId: row.category_id, amount: row.amount, description: row.description, date: row.date, method: row.payment_method, notes: row.notes }, n, f)
+    if (!id) throw new ApiError(409, 'Crea un período antes de registrar compras en cuotas')
+    const first = await sql`select * from transactions where id = ${id}`
+    return c.json({ data: (await withCategory(first))[0], message: 'Compra en cuotas creada' }, 201)
+  }
   const rows = await sql`insert into transactions (user_id, category_id, period_id, type, amount, description, date, payment_method, notes, is_fixed,
       flight_date, flight_return_date, flight_origin, flight_destination)
     values (${row.user_id}, ${row.category_id}, ${row.period_id}, ${row.type}, ${row.amount}, ${row.description}, ${row.date}, ${row.payment_method}, ${row.notes}, ${row.is_fixed},
@@ -365,6 +396,7 @@ app.patch('/transactions/:id', async (c) => {
   const b = await body(c), userId = c.get('userId')
   const [old] = await sql`select * from transactions where id = ${pathId(c)} and user_id = ${userId}`
   if (!old) throw new ApiError(404, 'Transacción no encontrada')
+  if (old.installmentGroup) throw new ApiError(409, 'Esta es una cuota. Edita la compra completa.')
   const categoryId = b.categoryId ? await ownCategory(userId, b.categoryId) : old.categoryId
   const periodId = b.periodId === undefined ? old.periodId : b.periodId ? (await ownPeriod(userId, b.periodId)).id : null
   const notes = b.notes === undefined ? old.notes : b.notes ? text(b.notes, 'La nota', 2000) : null
@@ -381,9 +413,12 @@ app.patch('/transactions/:id', async (c) => {
   return c.json({ data: (await withCategory(rows))[0], message: 'Transacción actualizada' })
 })
 
+// Eliminar una cuota elimina la compra completa.
 app.delete('/transactions/:id', async (c) => {
-  const [row] = await sql`delete from transactions where id = ${pathId(c)} and user_id = ${c.get('userId')} returning id`
-  if (!row) throw new ApiError(404, 'Transacción no encontrada')
+  const id = pathId(c), userId = c.get('userId')
+  const rows = await sql`delete from transactions where user_id = ${userId}
+    and (id = ${id} or installment_group = (select installment_group from transactions where id = ${id} and user_id = ${userId})) returning id`
+  if (!rows.length) throw new ApiError(404, 'Transacción no encontrada')
   return c.json({ message: 'Transacción eliminada' })
 })
 
