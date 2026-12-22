@@ -4,6 +4,12 @@ import { matchCategory, norm, parseMessage } from './parse.ts'
 
 const TOKEN = () => Deno.env.get('TELEGRAM_BOT_TOKEN')
 const API = () => Deno.env.get('TELEGRAM_API') ?? 'https://api.telegram.org'
+const APP_URL = 'https://gastos-web-alpha.vercel.app'
+const openApp = (path = '/dashboard', label = 'Abrir la app') => [{ text: label, url: APP_URL + path }]
+const COMMANDS = [
+  { command: 'resumen', description: 'Ver el período actual' }, { command: 'app', description: 'Abrir la app' },
+  { command: 'ayuda', description: 'Ver ejemplos' }, { command: 'desvincular', description: 'Desconectar este chat' },
+]
 const METHOD_NAMES: Record<string, string> = {
   credit_card: 'tarjeta de crédito', debit_card: 'tarjeta de débito', bank_transfer: 'transferencia', cash: 'efectivo', digital_wallet: 'billetera digital',
 }
@@ -18,6 +24,7 @@ Ingresos: ingreso 1500000 sueldo
 Pasajes: pasaje 45000 La Serena a Antofagasta 12/01 vuelta 20/01
 
 /resumen muestra tu período actual
+/app abre la app
 /desvincular desconecta este chat`
 
 const clp = (n: number) => {
@@ -65,7 +72,7 @@ export function telegram(app: Hono<any>, sql: any, derive: (use: string) => Prom
     lines.push('', income > 0 ? `Te queda ${clp(income - spent)}` : `Llevas ${clp(spent)} en gastos. Registra tu sueldo para saber cuánto te queda.`)
     const actions = [{ text: 'Deshacer', callback_data: `d:${id}` }]
     if (!t.flightDate) actions.unshift({ text: 'Cambiar categoría', callback_data: `k:${id}` })
-    return { text: lines.join('\n'), reply_markup: { inline_keyboard: [actions] } }
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: [actions, openApp()] } }
   }
 
   // Devuelve la respuesta para el mensaje; guarda solo si entendió monto, categoría y período.
@@ -76,7 +83,7 @@ export function telegram(app: Hono<any>, sql: any, derive: (use: string) => Prom
     if (p.kind === 'flight' && !p.flight) return { text: 'Para un pasaje necesito la ruta y la fecha del vuelo. Por ejemplo:\npasaje 45000 La Serena a Antofagasta 12/01 vuelta 20/01' }
 
     const period = await periodAt(userId, p.date)
-    if (!period) return { text: `No lo guardé: ningún período incluye el ${day(p.date)}. Créalo en la app, en Períodos, y vuelve a enviarme el mensaje.` }
+    if (!period) return { text: `No lo guardé: ningún período incluye el ${day(p.date)}. Créalo en la app, en Períodos, y vuelve a enviarme el mensaje.`, reply_markup: { inline_keyboard: [openApp('/periods', 'Abrir Períodos')] } }
 
     const all = await categoriesOf(userId)
     let category: any
@@ -105,12 +112,12 @@ export function telegram(app: Hono<any>, sql: any, derive: (use: string) => Prom
 
   const summary = async (userId: string, today: string) => {
     const p = await periodAt(userId, today)
-    if (!p) return { text: 'Ningún período incluye el día de hoy. Créalo en la app, en Períodos.' }
+    if (!p) return { text: 'Ningún período incluye el día de hoy. Créalo en la app, en Períodos.', reply_markup: { inline_keyboard: [openApp('/periods', 'Abrir Períodos')] } }
     const { income, spent } = await balance(userId, p.id)
     const top = await sql`select c.name, sum(t.amount)::float8 as total from transactions t join categories c on c.id = t.category_id
       where t.user_id = ${userId} and t.period_id = ${p.id} and t.type = 'expense' group by c.id order by total desc limit 8`
     return { text: [`${p.name}`, `Ingresos: ${clp(income)}`, `Gastos: ${clp(spent)}`, `Te queda: ${clp(income - spent)}`,
-      ...(top.length ? ['', ...top.map((x: any) => `${x.name}: ${clp(x.total)}`)] : [])].join('\n') }
+      ...(top.length ? ['', ...top.map((x: any) => `${x.name}: ${clp(x.total)}`)] : [])].join('\n'), reply_markup: { inline_keyboard: [openApp()] } }
   }
 
   const onMessage = async (m: any) => {
@@ -128,7 +135,10 @@ export function telegram(app: Hono<any>, sql: any, derive: (use: string) => Prom
     if (!text) return send({ text: 'Por ahora solo entiendo mensajes de texto. Por ejemplo: 12500 supermercado' })
     const today = chileDay(m.date)
     const command = text.match(/^\/(\w+)/)?.[1]?.toLowerCase()
-    if (command === 'start' || command === 'ayuda' || command === 'help') return send({ text: HELP })
+    if (command === 'start' || command === 'ayuda' || command === 'help' || command === 'app') {
+      await call('setMyCommands', { commands: COMMANDS }) // mantiene al día el menú del bot
+      return send({ text: command === 'app' ? 'Aquí está tu app:' : HELP, reply_markup: { inline_keyboard: [openApp()] } })
+    }
     if (command === 'resumen') return send(await summary(link.userId, today))
     if (command === 'desvincular') {
       await sql`delete from telegram_links where chat_id = ${chat}`
@@ -199,7 +209,7 @@ export function telegram(app: Hono<any>, sql: any, derive: (use: string) => Prom
         const url = `${Deno.env.get('SUPABASE_URL')}/functions/v1/api/telegram/webhook`
         const hook = me && await call('setWebhook', { url, secret_token: await secret(), allowed_updates: ['message', 'callback_query'] })
         if (!hook) return c.json({ error: 'Telegram no aceptó la clave del bot. Revisa que esté bien copiada.' }, 409)
-        await call('setMyCommands', { commands: [{ command: 'resumen', description: 'Ver el período actual' }, { command: 'ayuda', description: 'Ver ejemplos' }, { command: 'desvincular', description: 'Desconectar este chat' }] })
+        await call('setMyCommands', { commands: COMMANDS })
         const code = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
         await sql`delete from telegram_codes where user_id = ${c.get('userId')} or expires_at < now()`
         await sql`delete from telegram_updates where created_at < now() - interval '7 days'`
