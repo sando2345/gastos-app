@@ -5,6 +5,7 @@ import { cors } from 'hono/cors'
 import { sign, verify } from 'hono/jwt'
 import postgres from 'postgres'
 import bcrypt from 'bcryptjs'
+import { telegram } from './telegram.ts'
 
 const EXTRA_CATEGORY_ID = '00000000-0000-0000-0000-000000000099'
 const MESES = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre']
@@ -16,13 +17,14 @@ const sql = postgres(Deno.env.get('SUPABASE_DB_URL')!, {
   prepare: false, max: 3, idle_timeout: 20, transform: postgres.camel,
 })
 
-// La clave que firma las sesiones se deriva de la clave de servicio del proyecto.
-const jwtSecret = (async () => {
+// Las claves propias se derivan de la clave de servicio del proyecto: no hay que configurarlas a mano.
+const derive = async (use: string) => {
   const enc = new TextEncoder()
   const key = await crypto.subtle.importKey('raw', enc.encode(Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
-  const mac = await crypto.subtle.sign('HMAC', key, enc.encode('gastos-app/sesiones/v1'))
+  const mac = await crypto.subtle.sign('HMAC', key, enc.encode(use))
   return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, '0')).join('')
-})()
+}
+const jwtSecret = derive('gastos-app/sesiones/v1')
 
 class ApiError extends Error {
   constructor(public status: 400 | 401 | 404 | 409, message: string) { super(message) }
@@ -75,6 +77,16 @@ const text = (v: unknown, name: string, max = 300) => {
 const kind = (v: unknown) => { if (v !== 'income' && v !== 'expense') throw new ApiError(400, 'El tipo no es válido'); return v }
 const method = (v: unknown) => { if (!PAYMENT_METHODS.includes(v as string)) throw new ApiError(400, 'El medio de pago no es válido'); return v as string }
 
+// Datos del vuelo de un pasaje; sin fecha de vuelo, el movimiento no es un pasaje.
+const NO_FLIGHT = { date: null, back: null, origin: null, destination: null }
+const flight = (b: Record<string, any>, type: string) => {
+  if (!b.flightDate) return NO_FLIGHT
+  if (type !== 'expense') throw new ApiError(400, 'Un pasaje debe registrarse como gasto')
+  const date = day(b.flightDate), back = b.flightReturnDate ? day(b.flightReturnDate) : null
+  if (back && back < date) throw new ApiError(400, 'La vuelta no puede ser antes de la ida')
+  return { date, back, origin: text(b.flightOrigin, 'El origen', 80), destination: text(b.flightDestination, 'El destino', 80) }
+}
+
 // Nadie puede usar categorías ni períodos de otra cuenta.
 const ownCategory = async (userId: string, id: unknown) => {
   const [c] = isId(id) ? await sql`select id from categories where id = ${id} and (is_default or user_id = ${userId})` : []
@@ -126,6 +138,9 @@ app.post('/auth/login', async (c) => {
   if (!u || !(await bcrypt.compare(b.password, u.passwordHash))) throw new ApiError(401, 'Email o contraseña incorrectos')
   return c.json(await session(u))
 })
+
+const bot = telegram(app, sql, derive)
+bot.webhook()
 
 // Desde aquí, todo exige sesión.
 app.use('*', async (c, next) => {
@@ -316,6 +331,11 @@ app.get('/transactions/dashboard', async (c) => {
   } })
 })
 
+// Todos los pasajes, por fecha de vuelo.
+app.get('/transactions/flights', async (c) =>
+  c.json({ data: await withCategory(await sql`select * from transactions
+    where user_id = ${c.get('userId')} and flight_date is not null order by flight_date, created_at limit 1000`) }))
+
 app.post('/transactions/copy-fixed', async (c) => {
   const b = await body(c), userId = c.get('userId')
   const from = await ownPeriod(userId, b.fromPeriodId), to = await ownPeriod(userId, b.toPeriodId)
@@ -333,8 +353,11 @@ app.post('/transactions', async (c) => {
     type: kind(b.type), amount: money(b.amount), description: text(b.description, 'La descripción'), date: day(b.date),
     payment_method: method(b.paymentMethod || 'cash'), notes: b.notes ? text(b.notes, 'La nota', 2000) : null, is_fixed: b.isFixed === true,
   }
-  const rows = await sql`insert into transactions (user_id, category_id, period_id, type, amount, description, date, payment_method, notes, is_fixed)
-    values (${row.user_id}, ${row.category_id}, ${row.period_id}, ${row.type}, ${row.amount}, ${row.description}, ${row.date}, ${row.payment_method}, ${row.notes}, ${row.is_fixed}) returning *`
+  const f = flight(b, row.type)
+  const rows = await sql`insert into transactions (user_id, category_id, period_id, type, amount, description, date, payment_method, notes, is_fixed,
+      flight_date, flight_return_date, flight_origin, flight_destination)
+    values (${row.user_id}, ${row.category_id}, ${row.period_id}, ${row.type}, ${row.amount}, ${row.description}, ${row.date}, ${row.payment_method}, ${row.notes}, ${row.is_fixed},
+      ${f.date}, ${f.back}, ${f.origin}, ${f.destination}) returning *`
   return c.json({ data: (await withCategory(rows))[0], message: 'Transacción creada' }, 201)
 })
 
@@ -345,8 +368,12 @@ app.patch('/transactions/:id', async (c) => {
   const categoryId = b.categoryId ? await ownCategory(userId, b.categoryId) : old.categoryId
   const periodId = b.periodId === undefined ? old.periodId : b.periodId ? (await ownPeriod(userId, b.periodId)).id : null
   const notes = b.notes === undefined ? old.notes : b.notes ? text(b.notes, 'La nota', 2000) : null
-  const rows = await sql`update transactions set category_id = ${categoryId}, period_id = ${periodId},
-      type = ${b.type ? kind(b.type) : old.type}, amount = ${b.amount === undefined ? old.amount : money(b.amount)},
+  const type = b.type ? kind(b.type) : old.type
+  const f = b.flightDate !== undefined ? flight(b, type) : type === 'income' || !old.flightDate ? NO_FLIGHT : {
+    date: isoDay(old.flightDate), back: old.flightReturnDate && isoDay(old.flightReturnDate), origin: old.flightOrigin, destination: old.flightDestination,
+  }
+  const rows = await sql`update transactions set category_id = ${categoryId}, period_id = ${periodId}, type = ${type},
+      flight_date = ${f.date}, flight_return_date = ${f.back}, flight_origin = ${f.origin}, flight_destination = ${f.destination}, amount = ${b.amount === undefined ? old.amount : money(b.amount)},
       description = ${b.description ? text(b.description, 'La descripción') : old.description},
       date = ${b.date ? day(b.date) : isoDay(old.date)}, payment_method = ${b.paymentMethod ? method(b.paymentMethod) : old.paymentMethod},
       notes = ${notes}, is_fixed = ${b.isFixed === undefined ? old.isFixed : b.isFixed === true}, updated_at = now()
@@ -359,5 +386,7 @@ app.delete('/transactions/:id', async (c) => {
   if (!row) throw new ApiError(404, 'Transacción no encontrada')
   return c.json({ message: 'Transacción eliminada' })
 })
+
+bot.account()
 
 Deno.serve(app.fetch)
